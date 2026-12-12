@@ -29,23 +29,25 @@ logger:
     proflame2: VERBOSE
 ```
 
-Debug buttons are defined (commented out) in `proflame2_fireplace.yaml` and can be uncommented to test CC1101 hardware, verify checksums, and inspect raw packet encoding.
+Debug buttons are defined (commented out) in `proflame2_fireplace.yaml` and can be uncommented to check the CC1101 config and hardware, compare registers, and inspect raw packet encoding.
 
 ## Architecture
 
 The component has three layers:
 
-**Python config layer** (`components/proflame2/__init__.py`) — ESPHome schema definition, YAML validation, and C++ code generation. Registers all entities: 4 switches (power, pilot, aux, secondary_flame), 3 number sliders (flame 0-6, fan 0-6, light 0-6), and a send button. This is the ESPHome integration glue.
+**Python config layer** (`components/proflame2/__init__.py`) — ESPHome schema definition, YAML validation, and C++ code generation. Registers all entities: 5 switches (power, pilot, aux, secondary_flame, thermostat), 3 number sliders (flame 0-6, fan 0-6, light 0-6), and a send button. This is the ESPHome integration glue.
 
 **C++ header** (`components/proflame2/proflame2_cc1101.h`) — Defines CC1101 register constants, strobe commands, `ProFlame2Command` state struct, and the `ProFlame2Component` class interface. `ProFlame2Component` inherits from both `Component` and `spi::SPIDevice`.
 
 **C++ implementation** (`components/proflame2/proflame2_cc1101.cpp`) — Core logic organized into:
 - CC1101 hardware driver (SPI register read/write, reset, configure with 26-register config)
 - Protocol encoding: `build_packet()` assembles 91-bit packet (7 × 13-bit words), `encode_manchester()` expands to 182 bits, `calculate_checksum()` uses nibble-based XOR with tuned constants (0x05,0x02 for cmd1; 0x04,0x04 for cmd2)
-- Non-blocking TX state machine: `transmit_command()` queues 5 repeats, `start_tx_()` primes the 64-byte CC1101 FIFO, `service_tx_()` refills FIFO in `loop()` while monitoring MARCSTATE/TXBYTES registers
+- Non-blocking TX state machine: `transmit_command()` builds one contiguous burst of 5 repeats (23 bytes each + 2 zero gap bytes = 125 bytes), `start_tx_()` primes the 64-byte CC1101 FIFO, `service_tx_()` refills the FIFO in `loop()` while monitoring MARCSTATE/TXBYTES (read via `read_status_stable_()`, which re-reads until two reads agree per the CC1101 errata)
 - Control setters update `current_state_` (a `ProFlame2Command` struct) and publish state back to HA entities
+- State persistence: after each transmit, `save_state_()` writes `current_state_` to flash via ESPHome preferences; `setup()` restores and publishes it. The preference key includes the serial number and `PREF_VERSION` — bump `PREF_VERSION` if `ProFlame2Command`'s layout changes
+- `setup()` reads PARTNUM/VERSION and calls `mark_failed()` if no CC1101 answers (VERSION 0x00/0xFF)
 
-**Transmission flow:** HA entity change → setter updates `current_state_` + sets `buffer_dirty` → `loop()` calls `transmit_command()` when timing allows (200ms min interval) → packet built + Manchester-encoded → 5 repeats with 2ms gaps sent via FIFO → fireplace decodes and acts.
+**Transmission flow:** HA entity change → setter updates `current_state_` (nothing is sent yet) → user presses the Send button → `queue_send()` sets `send_pending_` → `loop()` calls `transmit_command()` when timing allows (200ms min interval) → packet built + Manchester-encoded → single 125-byte burst (5 repeats) streamed through the FIFO → state saved to flash → fireplace decodes and acts.
 
 ## Key Protocol Details
 
@@ -69,4 +71,4 @@ proflame2:
   cs_pin: GPIO21
 ```
 
-Optional pins/settings: `gdo0_pin`, `serial_number`, and per-entity `name`/`id`/platform attributes for all 8 entities.
+Optional pins/settings: `gdo0_pin`, `serial_number`, and per-entity `name`/`id`/platform attributes for all 9 entities (5 switches, 3 numbers, send button). Never commit a real remote serial number; `test_compile.yaml` uses a placeholder.

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "esphome/core/component.h"
+#include "esphome/core/preferences.h"
 #include "esphome/components/spi/spi.h"
 #include "esphome/components/switch/switch.h"
 #include "esphome/components/number/number.h"
@@ -52,7 +53,9 @@ static const uint8_t CC1101_TEST2 = 0x2C;
 static const uint8_t CC1101_TEST1 = 0x2D;
 static const uint8_t CC1101_TEST0 = 0x2E;
 
-// Additional registers needed for TX state management
+// Status registers (read with 0xC0)
+static const uint8_t CC1101_PARTNUM = 0x30;
+static const uint8_t CC1101_VERSION = 0x31;
 static const uint8_t CC1101_MARCSTATE = 0x35;  // Status register (read with 0xC0)
 static const uint8_t CC1101_TXBYTES = 0x3A;    // Status register (read with 0xC0)
 static const uint8_t CC1101_PATABLE = 0x3E;    // PA table
@@ -69,7 +72,9 @@ static const uint8_t CC1101_SFTX         = 0x3A;  // Flush TX FIFO strobe
 static const uint8_t CC1101_SFRX         = 0x3B;  // Flush RX FIFO strobe
 static const uint8_t CC1101_TXFIFO_BURST = 0x7F;  // TX FIFO burst-write SPI address
 
-// ProFlame 2 packet structure
+// ProFlame 2 packet structure.
+// Also persisted to flash as-is: changing its layout invalidates saved state
+// (bump PREF_VERSION in the .cpp when you do).
 struct ProFlame2Command {
   bool pilot_cpi;        // 0=IPI, 1=CPI
   uint8_t light_level;   // 0-6
@@ -148,6 +153,16 @@ class ProFlame2Component : public Component,
   uint8_t calculate_checksum(uint8_t cmd_byte, uint8_t c_const, uint8_t d_const);
   uint8_t calculate_parity(uint16_t data);
 
+  // Read a status register until two consecutive reads agree (CC1101 errata:
+  // MARCSTATE/TXBYTES can be read wrong while they are changing).
+  uint8_t read_status_stable_(uint8_t reg);
+
+  // Persist the last transmitted state so a reboot doesn't send a stale
+  // all-off packet on the next change.
+  void save_state_();
+  void publish_state_();
+  ESPPreferenceObject pref_;
+
   // Non-blocking TX state machine
   void start_tx_(const uint8_t *data, size_t len);
   void service_tx_();
@@ -191,11 +206,8 @@ class ProFlame2Component : public Component,
   size_t tx_pos_{0};
   uint32_t tx_start_ms_{0};
 
-  // Repeat handling
-  static constexpr uint8_t TX_REPEAT_TARGET = 5;   // 5 repeats like the real remote
-  static constexpr uint16_t TX_REPEAT_GAP_MS = 2;  // tighter gap to keep repeats in one burst
-  uint8_t tx_repeat_left_{0};
-  uint32_t tx_next_repeat_ms_{0};
+  // All repeats are sent as one contiguous burst (see transmit_command()).
+  static constexpr uint8_t TX_REPEAT_TARGET = 5;  // 5 repeats like the real remote
 };
 
 // Switch implementations

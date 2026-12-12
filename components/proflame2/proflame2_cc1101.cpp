@@ -17,6 +17,9 @@ namespace proflame2 {
 
 static const char *const TAG = "proflame2";
 
+// Bump when ProFlame2Command's layout changes so old saved state is ignored.
+static const uint32_t PREF_VERSION = 1;
+
 // CC1101 Configuration for 314.973 MHz OOK at 2400 baud
 static const uint8_t CC1101_CONFIG[][2] = {
     {CC1101_IOCFG0, 0x02},   {CC1101_FIFOTHR, 0x47}, {CC1101_PKTLEN, 125},
@@ -49,6 +52,18 @@ void ProFlame2Component::setup() {
   delay(10);
 #endif
 
+  // Verify a CC1101 is actually answering before going further. With no chip
+  // (or broken wiring) MISO floats or is stuck, giving 0x00/0xFF.
+  const uint8_t partnum = this->read_status_register(CC1101_PARTNUM);
+  const uint8_t version = this->read_status_register(CC1101_VERSION);
+  if (version == 0x00 || version == 0xFF) {
+    ESP_LOGE(TAG, "CC1101 not detected (PARTNUM=0x%02X VERSION=0x%02X); check wiring",
+             partnum, version);
+    this->mark_failed();
+    return;
+  }
+  ESP_LOGCONFIG(TAG, "CC1101 detected: PARTNUM=0x%02X VERSION=0x%02X", partnum, version);
+
   this->configure_cc1101();
 
   // PA table for OOK (OFF / ON)
@@ -61,44 +76,27 @@ void ProFlame2Component::setup() {
   }
   this->disable();
 
-  // init state
-  this->current_state_ = ProFlame2Command{
-      .pilot_cpi = false,
-      .light_level = 0,
-      .thermostat = false,
-      .power = false,
-      .secondary_flame = false,
-      .fan_level = 0,
-      .aux_power = false,
-      .flame_level = 0};
+  // Restore the last transmitted state. Every packet carries the full state, so
+  // starting from all-off after a reboot would turn the fireplace off on the
+  // next change. Keyed by serial so a different remote ID starts fresh.
+  this->current_state_ = ProFlame2Command{};
+  this->pref_ = global_preferences->make_preference<ProFlame2Command>(
+      fnv1_hash("proflame2_state") ^ this->serial_number_ ^ PREF_VERSION);
+  ProFlame2Command saved{};
+  if (this->pref_.load(&saved)) {
+    // Sanitize in case of corrupted flash.
+    saved.light_level = std::min<uint8_t>(saved.light_level, 6);
+    saved.fan_level = std::min<uint8_t>(saved.fan_level, 6);
+    saved.flame_level = std::min<uint8_t>(saved.flame_level, 6);
+    this->current_state_ = saved;
+    ESP_LOGCONFIG(TAG, "Restored saved fireplace state");
+  } else {
+    ESP_LOGCONFIG(TAG, "No saved state; starting with everything off");
+  }
 
-  // Publish initial states so HA shows 0/off after a reboot instead of
-  // "unknown". The RF link is one-way, so the fireplace's real state can't
-  // be read back; report what current_state_ would transmit.
-  if (this->power_switch_) {
-    this->power_switch_->publish_state(false);
-  }
-  if (this->pilot_switch_) {
-    this->pilot_switch_->publish_state(false);
-  }
-  if (this->aux_switch_) {
-    this->aux_switch_->publish_state(false);
-  }
-  if (this->secondary_flame_switch_) {
-    this->secondary_flame_switch_->publish_state(false);
-  }
-  if (this->thermostat_switch_) {
-    this->thermostat_switch_->publish_state(false);
-  }
-  if (this->flame_number_) {
-    this->flame_number_->publish_state(0);
-  }
-  if (this->fan_number_) {
-    this->fan_number_->publish_state(0);
-  }
-  if (this->light_number_) {
-    this->light_number_->publish_state(0);
-  }
+  // Publish so HA shows the real commanded state instead of "unknown". The RF
+  // link is one-way, so this is what we'd transmit, not a readback.
+  this->publish_state_();
 
   ESP_LOGCONFIG(TAG, "ProFlame 2 setup complete");
 }
@@ -107,7 +105,6 @@ void ProFlame2Component::loop() {
   if (this->send_pending_) {
     const uint32_t now = millis();
     if (this->spi_ready_ && this->tx_state_ == TX_IDLE &&
-        this->tx_repeat_left_ == 0 &&
         (now - this->last_transmission_ >= MIN_TRANSMISSION_INTERVAL)) {
       this->send_pending_ = false;
       this->buffer_dirty_ = false;
@@ -115,30 +112,9 @@ void ProFlame2Component::loop() {
     }
   }
 
-  // NOTE: tx_repeat_left_ is always 0 in normal operation — transmit_command()
-  // uses a single contiguous burst for all repeats. Block retained for potential
-  // future debug use.
-  // If we're in repeat-gap waiting window, fire next repeat when time arrives
-  if (this->tx_state_ == TX_IDLE && this->tx_repeat_left_ > 0) {
-    const uint32_t now = millis();
-    if (now >= this->tx_next_repeat_ms_) {
-      // next repeat of the SAME tx_buf_ (already loaded)
-      this->start_tx_(this->tx_buf_, this->tx_len_);
-      // start_tx_ sets TX_RUNNING; service_tx_ will decrement repeat count on
-      // completion
-    }
-  }
-
   if (this->tx_state_ == TX_RUNNING) {
     this->service_tx_();
     YIELD();
-  } else if (this->tx_repeat_left_ > 0) {
-    // Keep the repeat gap short; avoid long idle delays while waiting
-#ifdef USE_ESP_IDF
-    vTaskDelay(pdMS_TO_TICKS(1));
-#else
-    delay(1);
-#endif
   }
   // No delay when idle: blocking here stalls the whole ESPHome main loop.
 }
@@ -192,6 +168,19 @@ uint8_t ProFlame2Component::read_status_register(uint8_t reg) {
   uint8_t value = this->read_byte();
   this->disable();
   return value;
+}
+
+uint8_t ProFlame2Component::read_status_stable_(uint8_t reg) {
+  uint8_t prev = this->read_status_register(reg);
+  for (int i = 0; i < 8; i++) {
+    const uint8_t cur = this->read_status_register(reg);
+    if (cur == prev) {
+      return cur;
+    }
+    prev = cur;
+  }
+  ESP_LOGW(TAG, "Status reg 0x%02X never stabilized, using 0x%02X", reg, prev);
+  return prev;
 }
 
 void ProFlame2Component::send_strobe(uint8_t strobe) {
@@ -378,7 +367,7 @@ void ProFlame2Component::transmit_command() {
 
   // If currently transmitting, re-queue; loop() will send the latest state
   // once TX finishes and the minimum interval has elapsed.
-  if (this->tx_state_ == TX_RUNNING || this->tx_repeat_left_ > 0) {
+  if (this->tx_state_ == TX_RUNNING) {
     this->send_pending_ = true;
     return;
   }
@@ -431,12 +420,15 @@ void ProFlame2Component::transmit_command() {
     memset(dst + single_len, 0x00, gap_len);  // zero gap bytes between repeats
   }
   this->tx_len_ = total_len;
-  this->tx_repeat_left_ = 0;  // handled by single contiguous burst
 
   ESP_LOGD(TAG, "Sending single burst of %u bytes (%u repeats)", static_cast<unsigned>(this->tx_len_), static_cast<unsigned>(repeats));
 
   this->start_tx_(this->tx_buf_, this->tx_len_);
   this->last_transmission_ = now;
+
+  // Persist what the fireplace was just sent, so after a reboot we resume from
+  // the state it actually has (unsent slider edits are intentionally dropped).
+  this->save_state_();
 }
 
 void ProFlame2Component::start_tx_(const uint8_t *data, size_t len) {
@@ -500,8 +492,8 @@ void ProFlame2Component::service_tx_() {
   }
 
   const uint32_t now = millis();
-  const uint8_t marc = this->read_status_register(CC1101_MARCSTATE) & 0x1F;
-  const uint8_t txbytes_raw = this->read_status_register(CC1101_TXBYTES);
+  const uint8_t marc = this->read_status_stable_(CC1101_MARCSTATE) & 0x1F;
+  const uint8_t txbytes_raw = this->read_status_stable_(CC1101_TXBYTES);
   const bool underflow = (txbytes_raw & 0x80) != 0;
   const uint8_t txbytes = txbytes_raw & 0x7F;
 
@@ -512,7 +504,6 @@ void ProFlame2Component::service_tx_() {
     this->send_strobe(CC1101_SFTX);
     // Recover to idle so the next queued send still works; no auto-retry.
     this->tx_state_ = TX_IDLE;
-    this->tx_repeat_left_ = 0;
     return;
   }
 
@@ -524,11 +515,10 @@ void ProFlame2Component::service_tx_() {
     this->send_strobe(CC1101_SFTX);
     // Recover to idle so the next queued send still works; no auto-retry.
     this->tx_state_ = TX_IDLE;
-    this->tx_repeat_left_ = 0;
     return;
   }
 
-  // KEEP THIS REFILL LOGIC (this is your snippet — it stays)
+  // Refill the 64-byte FIFO as it drains.
   if (this->tx_pos_ < this->tx_len_) {
     const size_t free = (txbytes >= 64) ? 0 : (64 - txbytes);
     if (free > 0) {
@@ -561,20 +551,6 @@ void ProFlame2Component::service_tx_() {
     ESP_LOGD(TAG, "TX done: pos=%u len=%u", static_cast<unsigned>(this->tx_pos_),
              static_cast<unsigned>(this->tx_len_));
 
-    // NOTE: tx_repeat_left_ is always 0 in normal operation; see transmit_command().
-    // Count down repeats
-    if (this->tx_repeat_left_ > 0) {
-      this->tx_repeat_left_--;
-    }
-
-    if (this->tx_repeat_left_ > 0) {
-      // schedule next repeat after a short gap
-      this->tx_next_repeat_ms_ = millis() + TX_REPEAT_GAP_MS;
-      ESP_LOGD(TAG, "TX repeat scheduled: left=%u gap=%ums",
-               this->tx_repeat_left_, TX_REPEAT_GAP_MS);
-      return;
-    }
-
     ESP_LOGD(TAG, "TX complete (all repeats done)");
     // If a send was queued while transmitting, loop() picks up send_pending_
     // with proper interval gating.
@@ -582,6 +558,29 @@ void ProFlame2Component::service_tx_() {
 }
 
 void ProFlame2Component::queue_send() { this->send_pending_ = true; }
+
+void ProFlame2Component::save_state_() {
+  if (this->is_failed()) {
+    return;  // setup bailed before the preference was created
+  }
+  // ESPHome batches flash writes (flash_write_interval, default 1 min).
+  if (!this->pref_.save(&this->current_state_)) {
+    ESP_LOGW(TAG, "Failed to save fireplace state");
+  }
+}
+
+void ProFlame2Component::publish_state_() {
+  const auto &st = this->current_state_;
+  if (this->power_switch_) this->power_switch_->publish_state(st.power);
+  if (this->pilot_switch_) this->pilot_switch_->publish_state(st.pilot_cpi);
+  if (this->aux_switch_) this->aux_switch_->publish_state(st.aux_power);
+  if (this->secondary_flame_switch_)
+    this->secondary_flame_switch_->publish_state(st.secondary_flame);
+  if (this->thermostat_switch_) this->thermostat_switch_->publish_state(st.thermostat);
+  if (this->flame_number_) this->flame_number_->publish_state(st.flame_level);
+  if (this->fan_number_) this->fan_number_->publish_state(st.fan_level);
+  if (this->light_number_) this->light_number_->publish_state(st.light_level);
+}
 
 // Control methods
 void ProFlame2Component::set_power(bool state) {
