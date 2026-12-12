@@ -216,25 +216,6 @@ button:
   #         ESP_LOGI("pf2", "Sent! Check: rtl_433 -f 314973000 -R 207");
 
   # - platform: template
-  #   name: "Working Structure Power ON"
-  #   icon: "mdi:fire"
-  #   on_press:
-  #     - lambda: |-
-  #         auto* fireplace = id(fireplace);
-
-  #         // Update to correct values
-  #         fireplace->set_serial_number(0xAA9402);  // Correct serial
-
-  #         // Set state for Power ON
-  #         fireplace->current_state_.power = true;
-  #         fireplace->current_state_.thermostat = true;  // Your remote has this ON
-  #         fireplace->current_state_.flame_level = 6;
-  #         fireplace->current_state_.fan_level = 2;
-
-  #         // Use your existing transmit function
-  #         fireplace->transmit_command();
-
-  # - platform: template
   #   name: "DEBUG: What Am I Sending?"
   #   icon: "mdi:magnify"
   #   on_press:
@@ -263,81 +244,6 @@ button:
 
   #         // Now transmit and capture with rtl_433
   #         fireplace->transmit_command();
-
-  # - platform: template
-  #   name: "FIX: Force Correct Checksums"
-  #   icon: "mdi:check"
-  #   on_press:
-  #     - lambda: |-
-  #         auto* fireplace = id(fireplace);
-  #         ESP_LOGI("fix", "Using EXACT checksums from remote");
-
-  #         // Build a custom packet with exact values
-  #         uint8_t packet[12];
-  #         memset(packet, 0, 12);
-
-  #         // Insert exact bytes from Power ON capture
-  #         // Serial: 0xAA9402
-  #         // Cmd1: 0x02, Cmd2: 0x26
-  #         // Chk1: 0xBC, Chk2: 0x46
-
-  #         // This is simplified - needs proper bit packing
-  #         // but shows the concept
-  #         packet[0] = 0xAA;  // Serial MSB
-  #         packet[1] = 0x94;  // Serial MID  
-  #         packet[2] = 0x02;  // Serial LSB
-  #         packet[3] = 0x02;  // Cmd1 - POWER ON
-  #         packet[4] = 0x26;  // Cmd2
-  #         packet[5] = 0xBC;  // Checksum 1 (from capture)
-  #         packet[6] = 0x46;  // Checksum 2 (from capture)
-
-  #         // Manchester encode
-  #         uint8_t encoded[23];
-  #         memset(encoded, 0, 23);
-  #         fireplace->encode_manchester(packet, encoded, 91);
-
-  #         // Send with working config
-  #         fireplace->send_strobe(0x30);
-  #         delay(100);
-
-  #         // Set all working registers
-  #         fireplace->write_register(0x02, 0x06);
-  #         fireplace->write_register(0x22, 0x11);
-  #         fireplace->write_register(0x06, 23);
-  #         fireplace->write_register(0x08, 0x00);
-  #         fireplace->write_register(0x0D, 0x0C);
-  #         fireplace->write_register(0x0E, 0x1D);
-  #         fireplace->write_register(0x0F, 0x89);
-  #         fireplace->write_register(0x10, 0xF5);
-  #         fireplace->write_register(0x11, 0x83);
-  #         fireplace->write_register(0x12, 0x30);
-
-  #         // PA table
-  #         fireplace->enable();
-  #         fireplace->write_byte(0x3E | 0x40);
-  #         fireplace->write_byte(0x00);
-  #         fireplace->write_byte(0xC0);
-  #         fireplace->disable();
-
-  #         // Send 5 times
-  #         for(int i = 0; i < 5; i++) {
-  #           fireplace->send_strobe(0x36);
-  #           fireplace->send_strobe(0x3B);
-            
-  #           fireplace->enable();
-  #           fireplace->write_byte(0x7F);
-  #           for(int j = 0; j < 23; j++) {
-  #             fireplace->write_byte(encoded[j]);
-  #           }
-  #           fireplace->disable();
-            
-  #           fireplace->send_strobe(0x35);
-  #           delay(100);
-  #           fireplace->send_strobe(0x36);
-  #           delay(5);
-  #         }
-
-  #         ESP_LOGI("fix", "Sent with correct checksums!");
 
 text_sensor:
   - platform: wifi_info

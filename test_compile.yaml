@@ -28,7 +28,7 @@ proflame2:
   id: fireplace
   cs_pin: GPIO21
   gdo0_pin: GPIO22
-  serial_number: 0xAA9402
+  serial_number: 0x123456  # placeholder; use your remote's serial
 
   power:
     name: "Power"
