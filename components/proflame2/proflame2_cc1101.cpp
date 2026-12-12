@@ -107,7 +107,6 @@ void ProFlame2Component::loop() {
     if (this->spi_ready_ && this->tx_state_ == TX_IDLE &&
         (now - this->last_transmission_ >= MIN_TRANSMISSION_INTERVAL)) {
       this->send_pending_ = false;
-      this->buffer_dirty_ = false;
       this->transmit_command();
     }
   }
@@ -246,7 +245,7 @@ uint8_t ProFlame2Component::calculate_checksum(uint8_t cmd_byte, uint8_t c_const
 }
 
 void ProFlame2Component::build_packet(uint8_t *packet) {
-  memset(packet, 0, 12);
+  memset(packet, 0, PACKET_BYTES);
 
   uint8_t serial1 = (this->serial_number_ >> 16) & 0xFF;
   uint8_t serial2 = (this->serial_number_ >> 8) & 0xFF;
@@ -316,41 +315,24 @@ void ProFlame2Component::build_packet(uint8_t *packet) {
   }
 }
 
-void ProFlame2Component::encode_manchester(uint8_t *input, uint8_t *output,
+static inline void set_bit(uint8_t *buf, size_t idx) { buf[idx / 8] |= 0x80 >> (idx % 8); }
+
+// Each input bit becomes two chips: 1 -> "10", 0 -> "01". The first bit of
+// every 13-bit word is the sync symbol, sent as "11" regardless of its value.
+void ProFlame2Component::encode_manchester(const uint8_t *input, uint8_t *output,
                                            size_t input_bits) {
-  int out_index = 0;
-  memset(output, 0, 23);
+  memset(output, 0, ENCODED_BYTES);
 
   for (size_t i = 0; i < input_bits; i++) {
-    int byte_index = i / 8;
-    int bit_offset = 7 - (i % 8);
-    bool bit = (input[byte_index] >> bit_offset) & 1;
-
-    bool is_sync = (i % 13) == 0;
-
-    int out_byte = out_index / 8;
-    int out_bit = 7 - (out_index % 8);
-
-    if (is_sync) {
-      output[out_byte] |= (1 << out_bit);
-      out_index++;
-      out_bit = 7 - (out_index % 8);
-      if (out_bit == 7) {
-        out_byte++;
-      }
-      output[out_byte] |= (1 << out_bit);
-    } else if (bit) {
-      output[out_byte] |= (1 << out_bit);
-      out_index++;
-    } else {
-      out_index++;
-      out_bit = 7 - (out_index % 8);
-      if (out_bit == 7) {
-        out_byte++;
-      }
-      output[out_byte] |= (1 << out_bit);
+    const bool bit = (input[i / 8] >> (7 - (i % 8))) & 1;
+    const bool is_sync = (i % 13) == 0;
+    const size_t out = i * 2;
+    if (is_sync || bit) {
+      set_bit(output, out);
     }
-    out_index++;
+    if (is_sync || !bit) {
+      set_bit(output, out + 1);
+    }
   }
 }
 
@@ -360,14 +342,12 @@ void ProFlame2Component::transmit_command() {
     return;
   }
 
+  // Too soon after the last send, or still transmitting: queue it instead of
+  // dropping it. loop() sends the latest state once both clear.
   const uint32_t now = millis();
-  if (now - this->last_transmission_ < MIN_TRANSMISSION_INTERVAL) {
-    return;
-  }
-
-  // If currently transmitting, re-queue; loop() will send the latest state
-  // once TX finishes and the minimum interval has elapsed.
-  if (this->tx_state_ == TX_RUNNING) {
+  if (this->tx_state_ == TX_RUNNING ||
+      now - this->last_transmission_ < MIN_TRANSMISSION_INTERVAL) {
+    ESP_LOGD(TAG, "Transmitter busy, queueing send");
     this->send_pending_ = true;
     return;
   }
@@ -382,7 +362,7 @@ void ProFlame2Component::transmit_command() {
            this->current_state_.light_level, this->current_state_.aux_power,
            this->current_state_.secondary_flame);
 
-  uint8_t packet[12];
+  uint8_t packet[PACKET_BYTES];
   this->build_packet(packet);
 
   ESP_LOGD(TAG,
@@ -391,8 +371,8 @@ void ProFlame2Component::transmit_command() {
            packet[0], packet[1], packet[2], packet[3], packet[4], packet[5],
            packet[6], packet[7], packet[8], packet[9], packet[10], packet[11]);
 
-  uint8_t encoded[23];
-  this->encode_manchester(packet, encoded, 91);
+  uint8_t encoded[ENCODED_BYTES];
+  this->encode_manchester(packet, encoded, PACKET_BITS);
 
   ESP_LOGD(TAG, "Manchester encoded (182 bits = 23 bytes):");
   ESP_LOGD(TAG, "  %02X %02X %02X %02X %02X %02X %02X %02X", encoded[0],
@@ -406,7 +386,7 @@ void ProFlame2Component::transmit_command() {
            encoded[22]);
 
   // Build one contiguous burst containing all repeats (rtl_433 sees one packet)
-  const size_t single_len = 23;
+  const size_t single_len = ENCODED_BYTES;
   const size_t gap_len = 2;   // small zero gap (~6.7 ms at 2400 baud) between repeats
   const size_t repeats = TX_REPEAT_TARGET;
   const size_t total_len = repeats * (single_len + gap_len);
@@ -586,7 +566,6 @@ void ProFlame2Component::publish_state_() {
 void ProFlame2Component::set_power(bool state) {
   if (this->current_state_.power != state) {
     this->current_state_.power = state;
-    this->buffer_dirty_ = true;
     if (this->power_switch_) {
       this->power_switch_->publish_state(state);
     }
@@ -597,7 +576,6 @@ void ProFlame2Component::set_power(bool state) {
 void ProFlame2Component::set_pilot_mode(bool cpi_mode) {
   if (this->current_state_.pilot_cpi != cpi_mode) {
     this->current_state_.pilot_cpi = cpi_mode;
-    this->buffer_dirty_ = true;
     if (this->pilot_switch_) {
       this->pilot_switch_->publish_state(cpi_mode);
     }
@@ -611,7 +589,6 @@ void ProFlame2Component::set_flame_level(uint8_t level) {
   }
   if (this->current_state_.flame_level != level) {
     this->current_state_.flame_level = level;
-    this->buffer_dirty_ = true;
     if (this->flame_number_) {
       this->flame_number_->publish_state(level);
     }
@@ -625,7 +602,6 @@ void ProFlame2Component::set_fan_level(uint8_t level) {
   }
   if (this->current_state_.fan_level != level) {
     this->current_state_.fan_level = level;
-    this->buffer_dirty_ = true;
     if (this->fan_number_) {
       this->fan_number_->publish_state(level);
     }
@@ -639,7 +615,6 @@ void ProFlame2Component::set_light_level(uint8_t level) {
   }
   if (this->current_state_.light_level != level) {
     this->current_state_.light_level = level;
-    this->buffer_dirty_ = true;
     if (this->light_number_) {
       this->light_number_->publish_state(level);
     }
@@ -650,7 +625,6 @@ void ProFlame2Component::set_light_level(uint8_t level) {
 void ProFlame2Component::set_aux_power(bool state) {
   if (this->current_state_.aux_power != state) {
     this->current_state_.aux_power = state;
-    this->buffer_dirty_ = true;
     if (this->aux_switch_) {
       this->aux_switch_->publish_state(state);
     }
@@ -661,7 +635,6 @@ void ProFlame2Component::set_aux_power(bool state) {
 void ProFlame2Component::set_secondary_flame(bool state) {
   if (this->current_state_.secondary_flame != state) {
     this->current_state_.secondary_flame = state;
-    this->buffer_dirty_ = true;
     if (this->secondary_flame_switch_) {
       this->secondary_flame_switch_->publish_state(state);
     }
@@ -672,7 +645,6 @@ void ProFlame2Component::set_secondary_flame(bool state) {
 void ProFlame2Component::set_thermostat(bool state) {
   if (this->current_state_.thermostat != state) {
     this->current_state_.thermostat = state;
-    this->buffer_dirty_ = true;
     if (this->thermostat_switch_) {
       this->thermostat_switch_->publish_state(state);
     }
