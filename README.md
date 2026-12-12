@@ -80,7 +80,7 @@ Use mine or fork and use your own:
 
 ```yaml
 external_components:
-  - source: github://marksieczkowski/esphome-proflame2@main
+  - source: github://marksieczkowski/proflame2-esp@v3.2.0
     components: [proflame2]
 ```
 

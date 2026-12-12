@@ -47,7 +47,7 @@ spi:
   mosi_pin: GPIO23
 
 external_components:
-  - source: github://marksieczkowski/proflame2-esp@main
+  - source: github://marksieczkowski/proflame2-esp@v3.2.0
     components: [proflame2]
 
 proflame2:

@@ -72,6 +72,11 @@ static const uint8_t CC1101_SFTX         = 0x3A;  // Flush TX FIFO strobe
 static const uint8_t CC1101_SFRX         = 0x3B;  // Flush RX FIFO strobe
 static const uint8_t CC1101_TXFIFO_BURST = 0x7F;  // TX FIFO burst-write SPI address
 
+// Packet sizes: 7 words x 13 bits = 91 bits, Manchester-encoded to 182 bits.
+static constexpr size_t PACKET_BITS = 91;
+static constexpr size_t PACKET_BYTES = (PACKET_BITS + 7) / 8;        // 12
+static constexpr size_t ENCODED_BYTES = (PACKET_BITS * 2 + 7) / 8;   // 23
+
 // ProFlame 2 packet structure.
 // Also persisted to flash as-is: changing its layout invalidates saved state
 // (bump PREF_VERSION in the .cpp when you do).
@@ -143,8 +148,9 @@ class ProFlame2Component : public Component,
 
   ProFlame2Command current_state_{};
   void transmit_command();
+  // packet must hold PACKET_BYTES; output must hold ENCODED_BYTES.
   void build_packet(uint8_t *packet);
-  void encode_manchester(uint8_t *input, uint8_t *output, size_t input_len);
+  void encode_manchester(const uint8_t *input, uint8_t *output, size_t input_bits);
 
  protected:
   void reset_cc1101();
@@ -187,11 +193,9 @@ class ProFlame2Component : public Component,
 
   bool spi_ready_{false};
 
-  // buffer_dirty_: tracks whether current_state_ has unsent changes.
-  // Transmission is intentionally NOT triggered automatically on state changes —
-  // an explicit queue_send() call (Send button) is required to prevent accidental
-  // TX during rapid slider adjustments. Cleared together with send_pending_.
-  bool buffer_dirty_{false};
+  // Transmission is intentionally NOT triggered automatically on state changes:
+  // an explicit queue_send() (Send button) is required, to prevent accidental
+  // TX during rapid slider adjustments. loop() sends when this is set.
   bool send_pending_{false};
 
   // Timing
@@ -210,100 +214,68 @@ class ProFlame2Component : public Component,
   static constexpr uint8_t TX_REPEAT_TARGET = 5;  // 5 repeats like the real remote
 };
 
-// Switch implementations
-class ProFlame2PowerSwitch : public switch_::Switch, public Component {
+// Entities. They are not Components: they have no setup()/loop(), they only
+// forward user changes to the parent.
+enum class SwitchType : uint8_t { POWER, PILOT, AUX, SECONDARY_FLAME, THERMOSTAT };
+
+class ProFlame2Switch : public switch_::Switch {
  public:
   void set_parent(ProFlame2Component *parent) { this->parent_ = parent; }
-  void write_state(bool state) override {
-    this->parent_->set_power(state);
-  }
+  void set_type(SwitchType type) { this->type_ = type; }
 
  protected:
-  ProFlame2Component *parent_;
-};
-
-class ProFlame2PilotSwitch : public switch_::Switch, public Component {
- public:
-  void set_parent(ProFlame2Component *parent) { this->parent_ = parent; }
   void write_state(bool state) override {
-    this->parent_->set_pilot_mode(state);
+    switch (this->type_) {
+      case SwitchType::POWER:
+        this->parent_->set_power(state);
+        break;
+      case SwitchType::PILOT:
+        this->parent_->set_pilot_mode(state);
+        break;
+      case SwitchType::AUX:
+        this->parent_->set_aux_power(state);
+        break;
+      case SwitchType::SECONDARY_FLAME:
+        this->parent_->set_secondary_flame(state);
+        break;
+      case SwitchType::THERMOSTAT:
+        this->parent_->set_thermostat(state);
+        break;
+    }
   }
 
- protected:
-  ProFlame2Component *parent_;
+  ProFlame2Component *parent_{nullptr};
+  SwitchType type_{SwitchType::POWER};
 };
 
-class ProFlame2AuxSwitch : public switch_::Switch, public Component {
+enum class NumberType : uint8_t { FLAME, FAN, LIGHT };
+
+class ProFlame2Number : public number::Number {
  public:
   void set_parent(ProFlame2Component *parent) { this->parent_ = parent; }
-  void write_state(bool state) override {
-    this->parent_->set_aux_power(state);
-  }
+  void set_type(NumberType type) { this->type_ = type; }
 
  protected:
-  ProFlame2Component *parent_;
-};
-
-// Number component implementations
-class ProFlame2FlameNumber : public number::Number, public Component {
- public:
-  void set_parent(ProFlame2Component *parent) { this->parent_ = parent; }
   void control(float value) override {
-    uint8_t level = static_cast<uint8_t>(value);
-    this->parent_->set_flame_level(level);
+    const uint8_t level = static_cast<uint8_t>(value);
+    switch (this->type_) {
+      case NumberType::FLAME:
+        this->parent_->set_flame_level(level);
+        break;
+      case NumberType::FAN:
+        this->parent_->set_fan_level(level);
+        break;
+      case NumberType::LIGHT:
+        this->parent_->set_light_level(level);
+        break;
+    }
   }
 
- protected:
-  ProFlame2Component *parent_;
+  ProFlame2Component *parent_{nullptr};
+  NumberType type_{NumberType::FLAME};
 };
 
-class ProFlame2FanNumber : public number::Number, public Component {
- public:
-  void set_parent(ProFlame2Component *parent) { this->parent_ = parent; }
-  void control(float value) override {
-    uint8_t level = static_cast<uint8_t>(value);
-    this->parent_->set_fan_level(level);
-  }
-
- protected:
-  ProFlame2Component *parent_;
-};
-
-class ProFlame2LightNumber : public number::Number, public Component {
- public:
-  void set_parent(ProFlame2Component *parent) { this->parent_ = parent; }
-  void control(float value) override {
-    uint8_t level = static_cast<uint8_t>(value);
-    this->parent_->set_light_level(level);
-  }
-
- protected:
-  ProFlame2Component *parent_;
-};
-
-class ProFlame2SecondaryFlameSwitch : public switch_::Switch, public Component {
- public:
-  void set_parent(ProFlame2Component *parent) { this->parent_ = parent; }
-  void write_state(bool state) override {
-    this->parent_->set_secondary_flame(state);
-  }
-
- protected:
-  ProFlame2Component *parent_;
-};
-
-class ProFlame2ThermostatSwitch : public switch_::Switch, public Component {
- public:
-  void set_parent(ProFlame2Component *parent) { this->parent_ = parent; }
-  void write_state(bool state) override {
-    this->parent_->set_thermostat(state);
-  }
-
- protected:
-  ProFlame2Component *parent_;
-};
-
-class ProFlame2SendButton : public button::Button, public Component {
+class ProFlame2SendButton : public button::Button {
  public:
   void set_parent(ProFlame2Component *parent) { this->parent_ = parent; }
 
